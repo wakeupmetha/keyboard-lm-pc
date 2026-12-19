@@ -20,10 +20,17 @@
 
 Набранный текст хранится только в памяти. При вводе паролей ставь паузу.
 
+Скорость, память и качество правок для каждой модели — в [таблицах keyboard-lm-ru](https://github.com/wakeupmetha/keyboard-lm-ru#результаты).
+Другую модель из релиза можно передать первым аргументом: `keyboard-shell.exe model_medium_int8.bin`.
+
 ## Сборка
 ```
 cargo test
 cargo build --release
+```
+Синтетический тест без клавиатуры и экрана (скорость, память, опечатки, дописывание):
+```
+KB_BENCH=model_small_long_int8.bin KB_BENCH_TEXT=реплики.txt cargo test --release bench -- --ignored --nocapture --test-threads=1
 ```
 Для тестов и запуска положи `model_small_long_int8.bin` и `words.txt` из
 [релиза модели](https://github.com/wakeupmetha/keyboard-lm-ru/releases/latest) в корень репозитория.

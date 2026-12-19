@@ -217,6 +217,21 @@ pub fn bump(st: &mut State) {
 
 const MAX_COMPLETION: usize = 20;
 
+/// Жадно дописываем текущее слово: берём самую вероятную букву, пока модель не захочет пробел или знак.
+fn greedy_word(m: &model::Model, cache: &mut model::Cache, mut probs: Vec<f32>) -> (String, f32) {
+    let (mut sugg, mut p) = (String::new(), 1.0);
+    for _ in 0..MAX_COMPLETION {
+        let best = (0..probs.len()).max_by(|&a, &b| probs[a].total_cmp(&probs[b])).unwrap();
+        if !m.vocab[best].is_alphabetic() {
+            break;
+        }
+        sugg.push(m.vocab[best]);
+        p *= probs[best];
+        probs = model::softmax(&m.step(cache, best));
+    }
+    (sugg, p)
+}
+
 fn engine(m: model::Model, rx: Receiver<()>, ui: egui::Context) {
     while rx.recv().is_ok() {
         while rx.try_recv().is_ok() {} // пачку нажатий считаем один раз
@@ -231,19 +246,7 @@ fn engine(m: model::Model, rx: Receiver<()>, ui: egui::Context) {
         order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]));
         let next = order[..5].iter().map(|&i| (m.vocab[i], probs[i])).collect();
 
-        // жадно дописываем текущее слово
-        let (mut sugg, mut p, mut probs) = (String::new(), 1.0, probs);
-        if !word.is_empty() {
-            for _ in 0..MAX_COMPLETION {
-                let best = (0..probs.len()).max_by(|&a, &b| probs[a].total_cmp(&probs[b])).unwrap();
-                if !m.vocab[best].is_alphabetic() {
-                    break;
-                }
-                sugg.push(m.vocab[best]);
-                p *= probs[best];
-                probs = model::softmax(&m.step(&mut cache, best));
-            }
-        }
+        let (sugg, p) = if word.is_empty() { (String::new(), 1.0) } else { greedy_word(&m, &mut cache, probs) };
         let preview = (!word.is_empty())
             .then(|| DICT.get().unwrap().word_end(&word.to_lowercase(), &sugg, p, threshold))
             .flatten();
@@ -350,6 +353,9 @@ fn run() -> Result<(), String> {
     tray::remove();
     Ok(())
 }
+
+#[cfg(test)]
+mod bench;
 
 #[cfg(test)]
 mod tests {

@@ -62,6 +62,19 @@ pub struct Cache {
     pub len: usize,
 }
 
+#[cfg(test)]
+impl Cache {
+    /// Забыть последнюю позицию (для замера одного шага с тем же контекстом).
+    pub fn pop(&mut self) {
+        let n = self.len;
+        for kv in self.k.iter_mut().chain(self.v.iter_mut()) {
+            let per = kv.len() / n;
+            kv.truncate(per * (n - 1));
+        }
+        self.len -= 1;
+    }
+}
+
 pub struct Check {
     pub ids: Vec<usize>,
     pub logits: Vec<f32>,
@@ -121,6 +134,12 @@ impl Model {
             logits = self.step(&mut cache, i);
         }
         logits.iter().zip(&check.logits).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+    }
+
+    /// Число весов (= умножений на одну букву без внимания) — для таблицы ресурсов.
+    pub fn params(&self) -> usize {
+        let l: usize = self.layers.iter().map(|l| l.qkv.len() + l.proj.len() + l.fc.len() + l.fc2.len() + 4 * self.d).sum();
+        self.tok.len() + self.pos.len() + l + 2 * self.d
     }
 
     pub fn id(&self, c: char) -> Option<usize> {
