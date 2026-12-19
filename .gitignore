@@ -1,0 +1,5 @@
+target/
+*.bin
+words.txt
+# debug.log содержит набранный текст
+*.log

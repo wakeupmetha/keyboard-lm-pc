@@ -1,0 +1,19 @@
+[package]
+name = "keyboard-shell"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "persistence"] }
+serde_json = "1.0.157"
+windows = { version = "0.101.0", features = ["Win32_UI_Accessibility", "Win32_System_Com", "Win32_Foundation"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_Graphics_Dwm", "Win32_UI_Shell", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_System_Registry"] }
+
+[profile.dev]
+opt-level = 2 # модель в отладочной сборке слишком медленная
+
+[profile.release]
+opt-level = 3
+
+[build-dependencies]
+winresource = "0.1.34"
