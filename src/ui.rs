@@ -12,7 +12,8 @@ pub const FLYOUT_TITLE: &str = "keyboard-lm · настройки";
 pub static CLOSE_FLYOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const PILL: Vec2 = vec2(win::PILL_W, 40.0);
 
-const FLYOUT: Vec2 = vec2(360.0, 720.0);
+const FLYOUT_W: f32 = 360.0;
+const FLYOUT_PAD: f32 = 16.0;
 const FLASH_SECS: f32 = 1.6; // сколько светится вставленное нами слово
 
 // Тёмная тема Fluent
@@ -49,6 +50,7 @@ pub struct Widget {
     was_open: bool,
     open: f32, // насколько панель открыта, 0..1
     flyout_drawn: bool, // у панели уже есть первый кадр: можно показывать окно
+    flyout_h: f32, // высота панели по содержимому, измерена в прошлом кадре
     light: bool,
     theme_checked: Instant,
 }
@@ -98,6 +100,7 @@ impl Widget {
             was_open: false,
             open: 0.0,
             flyout_drawn: false,
+            flyout_h: 620.0,
             light: win::taskbar_is_light(),
             theme_checked: now,
         }
@@ -405,13 +408,14 @@ impl Widget {
     fn show_flyout(&mut self, ctx: &egui::Context) {
         let t = self.open;
         let pill = ctx.input(|i| i.viewport().outer_rect).unwrap_or(Rect::from_min_size(pos2(12.0, 900.0), PILL));
-        let above = pill.top() > FLYOUT.y + 16.0;
-        let y = if above { pill.top() - FLYOUT.y - 8.0 } else { pill.bottom() + 8.0 };
+        let size = vec2(FLYOUT_W, self.flyout_h);
+        let above = pill.top() > size.y + 16.0;
+        let y = if above { pill.top() - size.y - 8.0 } else { pill.bottom() + 8.0 };
         let builder = egui::ViewportBuilder::default()
             .with_title(FLYOUT_TITLE)
-            .with_inner_size(FLYOUT)
+            .with_inner_size(size)
             // панель выровнена по краю плашки, ближнему к трею или к левому краю
-            .with_position(pos2(if self.right_side { pill.right() - FLYOUT.x } else { pill.left() }, y))
+            .with_position(pos2(if self.right_side { pill.right() - size.x } else { pill.left() }, y))
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false)
@@ -422,6 +426,7 @@ impl Widget {
         let info = self.info.clone();
         let mut close = false;
         let mut autostart = self.autostart;
+        let mut height = size.y;
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("flyout"), builder, |ui, _| {
             if ui.input(|i| i.viewport().close_requested()) {
                 close = true;
@@ -437,15 +442,19 @@ impl Widget {
                 StrokeKind::Inside,
             );
             ui.set_opacity(ease);
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(16.0)));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(FLYOUT_PAD)));
             flyout_contents(&mut child, accent, &info, &mut autostart);
+            height = (child.min_rect().height() + 2.0 * FLYOUT_PAD).ceil();
         });
+        // содержимое другой высоты (прибавилась правка в списке): следующий кадр будет по размеру
+        let fits = height == self.flyout_h;
+        self.flyout_h = height;
         win::dress(FLYOUT_TITLE);
-        if self.flyout_drawn {
+        if self.flyout_drawn && fits {
             win::show(FLYOUT_TITLE);
         }
         self.flyout_drawn = true;
-        if t < 1.0 {
+        if t < 1.0 || !fits {
             ctx.request_repaint();
         }
         self.autostart = autostart;
@@ -487,6 +496,7 @@ fn flyout_contents(ui: &mut egui::Ui, accent: Color32, info: &str, autostart: &m
                 }
             });
         });
+        ui.add_space(6.0);
     });
     group(ui, "Программа", |ui| {
         let was = *autostart;
@@ -511,14 +521,13 @@ fn flyout_contents(ui: &mut egui::Ui, accent: Color32, info: &str, autostart: &m
     }
     let ms = st.infer_ms;
     drop(guard);
-    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(format!("{ms:.1} мс на нажатие · текст только в памяти")).font(font(10.5)).color(DIM));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new(egui::RichText::new("Выйти").font(font(12.5)).color(TEXT))).clicked() {
-                    crate::tray::quit();
-                }
-            });
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(format!("{ms:.1} мс на нажатие · текст только в памяти")).font(font(10.5)).color(DIM));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(egui::Button::new(egui::RichText::new("Выйти").font(font(12.5)).color(TEXT))).clicked() {
+                crate::tray::quit();
+            }
         });
     });
 }
@@ -530,7 +539,7 @@ fn group(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
         .fill(Color32::from_white_alpha(8))
         .stroke(Stroke::new(1.0, Color32::from_white_alpha(14)))
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(10))
+        .inner_margin(egui::Margin { bottom: 4, ..egui::Margin::same(10) }) // остальное — отступ последней строки
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             body(ui)
