@@ -1,5 +1,5 @@
 //! Мелочи Windows для виджета: где панель задач, цвет акцента, шрифты Fluent,
-//! окно поверх панели задач и без кражи фокуса (клик по виджету не уводит курсор из текста).
+//! окно на панели задач и без кражи фокуса (клик по виджету не уводит курсор из текста).
 
 use eframe::egui;
 use std::sync::Arc;
@@ -79,49 +79,100 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Держит наши окна поверх панели задач, вне Alt+Tab и без перехвата фокуса.
-/// Плашку ставит ровно на панель задач (в физических пикселях, чтобы не зависеть от масштаба):
-/// `place()` — сохранённое место плашки (левый край от начала панели, логические точки).
-pub fn pin_windows(pill: &'static str, flyout: &'static str, place: fn() -> Option<f32>) {
-    std::thread::spawn(move || loop {
-        static TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        // UI Automation не трогаем, пока окно не показалось: иначе первая отрисовка не наступает
-        let tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if tick >= 4 && tick % 4 == 0 {
-            refresh_busy();
+/// Стиль нашего окна: поверх всех, вне Alt+Tab, без перехвата фокуса и без системной рамки
+/// (иначе Windows рисует в углу красную кнопку закрытия и серую кайму). winit может вернуть свой стиль,
+/// поэтому зовём каждый кадр: если всё на месте, это две проверки.
+pub fn dress(title: &str) {
+    unsafe {
+        let hwnd = find(title);
+        if hwnd.is_null() {
+            return;
         }
-        for title in [pill, flyout] {
-            let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let want = ex | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) as isize;
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let frame = (WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX) as isize;
+        if ex == want && style & frame == 0 {
+            return;
+        }
+        no_dwm_frame(hwnd);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
+        let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, keep);
+    }
+}
+
+/// Показать окно, не забирая фокус у того, где печатают.
+pub fn show(title: &str) {
+    unsafe {
+        let hwnd = find(title);
+        if !hwnd.is_null() && IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOWNA);
+        }
+    }
+}
+
+fn find(title: &str) -> HWND {
+    let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) }
+}
+
+/// Окно `a` лежит выше окна `b`?
+unsafe fn is_above(a: HWND, b: HWND) -> bool {
+    unsafe {
+        let mut h = GetWindow(b, GW_HWNDPREV);
+        while !h.is_null() && h != a {
+            h = GetWindow(h, GW_HWNDPREV);
+        }
+        h == a
+    }
+}
+
+/// Держит плашку на панели задач: на своём месте (в физических пикселях, чтобы не зависеть от масштаба)
+/// и над самой панелью. Двигаем окно, только когда что-то изменилось: лишние SetWindowPos мигают
+/// и поднимают плашку над чужими меню.
+/// `place()` — сохранённое место плашки (левый край от начала панели, логические точки).
+pub fn pin_pill(title: &'static str, place: fn() -> Option<f32>) {
+    std::thread::spawn(|| loop {
+        // UI Automation не трогаем, пока окно не показалось: иначе первая отрисовка не наступает
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        refresh_busy();
+    });
+    std::thread::spawn(move || {
+        let mut hidden = false; // прячем только показанное: до первого кадра окно прячет сам eframe
+        loop {
+            // чаще, чем заметит глаз: клик по панели задач поднимает её над плашкой
+            std::thread::sleep(std::time::Duration::from_millis(30));
             unsafe {
-                let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
-                if hwnd.is_null() {
+                let hwnd = find(title);
+                let Some(bar) = taskbar().filter(|_| !hwnd.is_null()) else { continue };
+                // Поверх панели задач что-то на весь экран (игра, видео): Windows сама снимает с неё
+                // «поверх всех». Плашка уходит и возвращается вместе с ней.
+                let covered = GetWindowLongPtrW(bar.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST as isize == 0;
+                if covered != hidden {
+                    if covered && IsWindowVisible(hwnd) == 0 {
+                        continue;
+                    }
+                    hidden = covered;
+                    crate::debug(if hidden { "полный экран: плашка спрятана" } else { "плашка снова на месте" });
+                    if hidden {
+                        crate::ui::CLOSE_FLYOUT.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    ShowWindow(hwnd, if hidden { SW_HIDE } else { SW_SHOWNA });
+                }
+                if hidden || DRAGGING.load(std::sync::atomic::Ordering::SeqCst) {
                     continue;
                 }
-                no_dwm_frame(hwnd);
-                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let want = ex | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) as isize;
-                // без системного меню и рамки: иначе Windows рисует в углу красную кнопку закрытия
-                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                let frame = (WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX) as isize;
-                let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-                if ex != want || style & frame != 0 {
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
-                    SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
-                    flags |= SWP_FRAMECHANGED;
+                let Some(r) = pill_rect(place()) else { continue };
+                let mut now: RECT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut now);
+                let moved = (now.left, now.top, now.right, now.bottom) != (r.left, r.top, r.right, r.bottom);
+                if moved || !is_above(hwnd, bar.hwnd) {
+                    SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
                 }
-                // панель задач тоже «поверх всех»: периодически поднимаемся над ней.
-                // Плашке задаём и место, и размер в физических пикселях: строго внутри панели задач.
-                let (mut x, mut y, mut w, mut h) = (0, 0, 0, 0);
-                if title == pill && !DRAGGING.load(std::sync::atomic::Ordering::SeqCst) {
-                    if let Some(r) = pill_rect(place()) {
-                        (x, y, w, h) = (r.left, r.top, r.right - r.left, r.bottom - r.top);
-                        flags &= !(SWP_NOMOVE | SWP_NOSIZE);
-                    }
-                }
-                SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, flags);
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
     });
 }
 
@@ -189,13 +240,13 @@ pub fn refresh_busy() {
     let mut busy = Vec::new();
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        // без UI Automation останутся хотя бы трей и FluentFlyout
-        let _ = (|| -> windows::core::Result<()> {
+        let seen = (|| -> windows::core::Result<()> {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
             let root = uia.ElementFromHandle(windows::Win32::Foundation::HWND(bar.hwnd as _))?;
             let all = root.FindAll(TreeScope_Descendants, &uia.CreateTrueCondition()?)?;
             for i in 0..all.Length()? {
-                let r = all.GetElement(i)?.CurrentBoundingRectangle()?;
+                // кнопка могла исчезнуть, пока мы обходим список: пропускаем её, а не бросаем остальные
+                let Ok(r) = all.GetElement(i).and_then(|e| e.CurrentBoundingRectangle()) else { continue };
                 let (w, h) = (r.right - r.left, r.bottom - r.top);
                 // большие контейнеры во всю панель (сама панель, мост XAML, окно FluentFlyout) — не препятствия
                 if w > 0 && h > 16 && w < width / 2 {
@@ -204,6 +255,11 @@ pub fn refresh_busy() {
             }
             Ok(())
         })();
+        // Проводник занят и не ответил: верим прошлому списку, иначе плашка прыгнет на значки и обратно.
+        // Списка ещё не было — останутся хотя бы трей и FluentFlyout
+        if seen.is_err() && !BUSY.lock().unwrap().is_empty() {
+            return;
+        }
         if let Some(f) = fluent_widget(bar.hwnd) {
             busy.push((f.left, f.right));
         }
@@ -239,9 +295,8 @@ unsafe fn pill_rect(pos: Option<f32>) -> Option<RECT> {
 
 /// Начало перетаскивания плашки: запоминаем, где были курсор и окно.
 pub fn drag_begin(title: &str) {
-    let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
     unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        let hwnd = find(title);
         let (mut r, mut p): (RECT, _) = (std::mem::zeroed(), std::mem::zeroed());
         if !hwnd.is_null() && GetWindowRect(hwnd, &mut r) != 0 && GetCursorPos(&mut p) != 0 {
             *DRAG_FROM.lock().unwrap() = Some((p.x, r.left));
@@ -254,10 +309,9 @@ pub fn drag_begin(title: &str) {
 /// (левый край от начала панели, логические точки), чтобы сохранить.
 pub fn drag_move(title: &str) -> Option<f32> {
     let (cx0, wx0) = (*DRAG_FROM.lock().unwrap())?;
-    let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
     unsafe {
         let bar = taskbar()?;
-        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        let hwnd = find(title);
         let mut p = std::mem::zeroed();
         if hwnd.is_null() || GetCursorPos(&mut p) == 0 {
             return None;
@@ -322,9 +376,8 @@ unsafe fn no_dwm_frame(hwnd: HWND) {
 /// Курсор сейчас над окном с таким заголовком? Окно не забирает фокус, поэтому Windows не шлёт ему
 /// «мышь ушла», и egui считает наведение залипшим. Спрашиваем у системы напрямую.
 pub fn cursor_over(title: &str) -> bool {
-    let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
     unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        let hwnd = find(title);
         let mut r: RECT = std::mem::zeroed();
         let mut p = std::mem::zeroed();
         !hwnd.is_null() && GetWindowRect(hwnd, &mut r) != 0 && GetCursorPos(&mut p) != 0
@@ -366,6 +419,11 @@ pub fn foreground_fullscreen() -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_null() || hwnd == GetShellWindow() || hwnd == GetDesktopWindow() {
+            return false;
+        }
+        // развёрнутое окно с рамкой — не полный экран, даже если на его мониторе нет панели задач
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if style & WS_MAXIMIZE != 0 && style & WS_THICKFRAME != 0 {
             return false;
         }
         let mut r: RECT = std::mem::zeroed();

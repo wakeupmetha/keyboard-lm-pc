@@ -56,6 +56,7 @@ struct Layer {
 }
 
 /// Ключи и значения всех уже обработанных позиций, по слою.
+#[derive(Clone)]
 pub struct Cache {
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,

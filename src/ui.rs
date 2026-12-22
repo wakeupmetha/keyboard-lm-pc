@@ -12,7 +12,8 @@ pub const FLYOUT_TITLE: &str = "keyboard-lm · настройки";
 pub static CLOSE_FLYOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const PILL: Vec2 = vec2(win::PILL_W, 40.0);
 
-const FLYOUT: Vec2 = vec2(360.0, 720.0);
+const FLYOUT_W: f32 = 360.0;
+const FLYOUT_PAD: f32 = 16.0;
 const FLASH_SECS: f32 = 1.6; // сколько светится вставленное нами слово
 
 // Тёмная тема Fluent
@@ -47,6 +48,9 @@ pub struct Widget {
     autostart: bool,
     right_side: bool,
     was_open: bool,
+    open: f32, // насколько панель открыта, 0..1
+    flyout_drawn: bool, // у панели уже есть первый кадр: можно показывать окно
+    flyout_h: f32, // высота панели по содержимому, измерена в прошлом кадре
     light: bool,
     theme_checked: Instant,
 }
@@ -94,6 +98,9 @@ impl Widget {
             autostart: crate::tray::autostart_enabled(),
             right_side: true,
             was_open: false,
+            open: 0.0,
+            flyout_drawn: false,
+            flyout_h: 620.0,
             light: win::taskbar_is_light(),
             theme_checked: now,
         }
@@ -137,6 +144,12 @@ fn tail(text: &str, word: &str, words: usize) -> String {
     out
 }
 
+/// Остаток подсказки, если пользователь печатает ровно то, что она предлагала.
+fn carry(sugg: &str, old_line: &str, line: &str) -> String {
+    let typed = line.strip_prefix(old_line).unwrap_or("\0").to_lowercase();
+    sugg.strip_prefix(typed.as_str()).unwrap_or_default().to_string()
+}
+
 impl eframe::App for Widget {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4] // прозрачное окно: панель задач видна насквозь
@@ -155,6 +168,7 @@ impl eframe::App for Widget {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        win::dress(PILL_TITLE);
         if !self.styled {
             self.style(&ctx);
         }
@@ -187,12 +201,19 @@ impl eframe::App for Widget {
         let st = STATE.get().unwrap().lock().unwrap();
         let since_event = st.event.as_ref().map(|(t, _)| now.duration_since(*t).as_secs_f32()).unwrap_or(f32::MAX);
         animating |= since_event < FLASH_SECS;
-        let sugg = st.shown_suggestion().filter(|_| !st.paused).unwrap_or_default().to_string();
-        if sugg != self.last_sugg {
-            self.last_sugg = sugg.clone();
-            self.sugg_changed = now;
-        }
         let line = tail(&st.text, &st.word, 3);
+        // пока модель считает новую букву, держим остаток прежней подсказки: иначе она мигает на каждой клавише
+        let sugg = if st.sugg_version == st.version {
+            st.shown_suggestion().filter(|_| !st.paused).unwrap_or_default().to_string()
+        } else {
+            carry(&self.last_sugg, &self.last_line, &line)
+        };
+        if sugg != self.last_sugg {
+            if sugg.is_empty() || !self.last_sugg.ends_with(&sugg) {
+                self.sugg_changed = now; // новая подсказка проявляется, продолжение старой — нет
+            }
+            self.last_sugg = sugg.clone();
+        }
         // слово, которое мы только что вставили: подсветим его акцентом и подчеркнём
         let flash_word = st.event.as_ref().filter(|_| since_event < FLASH_SECS).and_then(|(_, e)| match e {
             Event::Fixed(_, b) | Event::Completed(_, b) | Event::Layout(_, b) => Some(b.clone()),
@@ -292,7 +313,7 @@ impl eframe::App for Widget {
         let x0 = rect.left() + 10.0;
         let max_text = rect.right() - 10.0 - if active { metric_w } else { 0.0 } - x0;
         let size = 15.0;
-        if line.trim().is_empty() && sugg.is_empty() {
+        if paused || (line.trim().is_empty() && sugg.is_empty()) {
             let hint = if paused { "Пауза" } else { "Печатайте…" };
             p.text(pos2(x0, rect.center().y), egui::Align2::LEFT_CENTER, hint, font(size), fg.gamma_multiply(0.4));
         } else {
@@ -369,8 +390,13 @@ impl eframe::App for Widget {
             }
         }
 
-        if self.flyout || ctx.animate_bool_with_time(egui::Id::unique("flyout-open"), self.flyout, 0.18) > 0.0 {
+        // свой шаг, а не animate_bool: после простоя egui отдаёт шаг длиннее всей анимации, и панель прыгает
+        let step = ctx.input(|i| i.unstable_dt).min(1.0 / 30.0) / 0.18;
+        self.open = (self.open + if self.flyout { step } else { -step }).clamp(0.0, 1.0);
+        if self.flyout || self.open > 0.0 {
             self.show_flyout(&ctx);
+        } else {
+            self.flyout_drawn = false;
         }
         if animating {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -380,30 +406,31 @@ impl eframe::App for Widget {
 
 impl Widget {
     fn show_flyout(&mut self, ctx: &egui::Context) {
+        let t = self.open;
         let pill = ctx.input(|i| i.viewport().outer_rect).unwrap_or(Rect::from_min_size(pos2(12.0, 900.0), PILL));
-        let above = pill.top() > FLYOUT.y + 16.0;
-        let y = if above { pill.top() - FLYOUT.y - 8.0 } else { pill.bottom() + 8.0 };
+        let size = vec2(FLYOUT_W, self.flyout_h);
+        let above = pill.top() > size.y + 16.0;
+        let y = if above { pill.top() - size.y - 8.0 } else { pill.bottom() + 8.0 };
         let builder = egui::ViewportBuilder::default()
             .with_title(FLYOUT_TITLE)
-            .with_inner_size(FLYOUT)
+            .with_inner_size(size)
             // панель выровнена по краю плашки, ближнему к трею или к левому краю
-            .with_position(pos2(if self.right_side { pill.right() - FLYOUT.x } else { pill.left() }, y))
+            .with_position(pos2(if self.right_side { pill.right() - size.x } else { pill.left() }, y))
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false)
             .with_taskbar(false)
+            .with_visible(false) // показываем сами, когда готов первый кадр и убрана рамка
             .with_always_on_top();
         let accent = self.accent;
         let info = self.info.clone();
-        let open = self.flyout;
         let mut close = false;
         let mut autostart = self.autostart;
+        let mut height = size.y;
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("flyout"), builder, |ui, _| {
-            let ctx = ui.ctx().clone();
             if ui.input(|i| i.viewport().close_requested()) {
                 close = true;
             }
-            let t = ctx.animate_bool_with_time(egui::Id::unique("flyout-anim"), open, 0.18);
             let ease = 1.0 - (1.0 - t).powi(3);
             let full = ui.max_rect();
             let rect = full.translate(vec2(0.0, if above { 12.0 } else { -12.0 } * (1.0 - ease)));
@@ -415,12 +442,21 @@ impl Widget {
                 StrokeKind::Inside,
             );
             ui.set_opacity(ease);
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(16.0)));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(FLYOUT_PAD)));
             flyout_contents(&mut child, accent, &info, &mut autostart);
-            if t < 1.0 && t > 0.0 {
-                ctx.request_repaint();
-            }
+            height = (child.min_rect().height() + 2.0 * FLYOUT_PAD).ceil();
         });
+        // содержимое другой высоты (прибавилась правка в списке): следующий кадр будет по размеру
+        let fits = height == self.flyout_h;
+        self.flyout_h = height;
+        win::dress(FLYOUT_TITLE);
+        if self.flyout_drawn && fits {
+            win::show(FLYOUT_TITLE);
+        }
+        self.flyout_drawn = true;
+        if t < 1.0 || !fits {
+            ctx.request_repaint();
+        }
         self.autostart = autostart;
         if close {
             crate::debug("настройки закрыты: окно попросили закрыть");
@@ -460,6 +496,7 @@ fn flyout_contents(ui: &mut egui::Ui, accent: Color32, info: &str, autostart: &m
                 }
             });
         });
+        ui.add_space(6.0);
     });
     group(ui, "Программа", |ui| {
         let was = *autostart;
@@ -484,14 +521,13 @@ fn flyout_contents(ui: &mut egui::Ui, accent: Color32, info: &str, autostart: &m
     }
     let ms = st.infer_ms;
     drop(guard);
-    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(format!("{ms:.1} мс на нажатие · текст только в памяти")).font(font(10.5)).color(DIM));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new(egui::RichText::new("Выйти").font(font(12.5)).color(TEXT))).clicked() {
-                    crate::tray::quit();
-                }
-            });
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(format!("{ms:.1} мс на нажатие · текст только в памяти")).font(font(10.5)).color(DIM));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(egui::Button::new(egui::RichText::new("Выйти").font(font(12.5)).color(TEXT))).clicked() {
+                crate::tray::quit();
+            }
         });
     });
 }
@@ -503,7 +539,7 @@ fn group(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
         .fill(Color32::from_white_alpha(8))
         .stroke(Stroke::new(1.0, Color32::from_white_alpha(14)))
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(10))
+        .inner_margin(egui::Margin { bottom: 4, ..egui::Margin::same(10) }) // остальное — отступ последней строки
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             body(ui)
@@ -549,4 +585,17 @@ fn toggle(ui: &mut egui::Ui, accent: Color32, on: &mut bool) -> egui::Response {
     let knob = Color32::from_gray(200).lerp_to_gamma(Color32::from_rgb(20, 20, 20), t);
     p.circle_filled(pos2(x, rect.center().y), 5.0 + 1.5 * hover, knob);
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::carry;
+
+    #[test]
+    fn suggestion_survives_matching_keys() {
+        assert_eq!(carry("ивет", "ну пр", "ну при"), "вет");
+        assert_eq!(carry("ивет", "ну пр", "ну пр"), "ивет"); // текст не менялся
+        assert_eq!(carry("ивет", "ну пр", "ну про"), ""); // печатают другое
+        assert_eq!(carry("ивет", "ну при", "ну пр"), ""); // стёрли букву
+    }
 }
