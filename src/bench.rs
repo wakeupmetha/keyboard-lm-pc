@@ -1,9 +1,9 @@
-//! Синтетический тест без клавиатуры и экрана: скорость, память и правки на проверочных репликах.
+//! Правила правок на настоящей модели и синтетический тест без клавиатуры и экрана: скорость, память, качество.
 //! KB_BENCH=модель1.bin,модель2.bin KB_BENCH_TEXT=реплики.txt [KB_BENCH_OUT=итог.jsonl]
 //! cargo test --release bench -- --ignored --nocapture --test-threads=1
 
 use crate::fix::{Change, Dict};
-use crate::{greedy_word, model, MAX_COMPLETION};
+use crate::{decide, greedy_word, model, MAX_COMPLETION};
 use std::time::Instant;
 
 const THRESHOLD: f32 = 0.6; // порог по умолчанию в оболочке
@@ -62,6 +62,35 @@ impl Score {
     }
 }
 
+/// То же, что делает оболочка, когда слово закончилось.
+fn change(m: &model::Model, dict: &Dict, ctx: &str, word: &str) -> Option<Change> {
+    let (mut cache, logits) = m.prefill(&format!("{ctx}{word}"), MAX_COMPLETION);
+    let (sugg, p) = greedy_word(m, &mut cache, model::softmax(&logits));
+    decide(m, dict, ctx, word, &sugg, p, THRESHOLD)
+}
+
+/// На настоящих модели и словаре: опечатки чинятся, а верные, новые и разговорные слова не трогаются.
+#[test]
+fn fixes_typos_and_leaves_the_rest() {
+    let (Ok((m, _)), Ok(dict)) = (model::Model::load("model_small_long_int8.bin"), Dict::load("words.txt")) else { return };
+    for (ctx, typo, want) in [
+        ("", "превет", "привет"), ("увидимся ", "зватра", "завтра"), ("я ", "сегодя", "сегодня"), ("большое ", "спасибл", "спасибо"),
+        ("", "пожалуйтса", "пожалуйста"), ("не ", "рабоатет", "работает"), ("3. ", "правела", "правила"), ("а ", "елси", "если"),
+    ] {
+        assert_eq!(change(&m, &dict, &format!("\n{ctx}"), typo), Some(Change::Fix(want.into())), "{typo}");
+    }
+    for ok in "деплой задеплой коммит пофиксил мердж редизайн промпт плашка трей фуллскрин чекни затести вебхук бэкенд апишка сквад \
+               ноды таск таски стейт кастомный деплоим ретрай юзай загуглю логи хостов занимаю подтверждаем чеках \
+               щас лол норм кринж хз спс имхо github commit deploy use tee cwd"
+        .split_whitespace()
+    {
+        for ctx in ["\n", "\nпроверь ", "\nну а "] {
+            let got = change(&m, &dict, ctx, ok).filter(|c| matches!(c, Change::Fix(_)));
+            assert_eq!(got, None, "{ok} не опечатка");
+        }
+    }
+}
+
 #[test]
 #[ignore]
 fn bench() {
@@ -80,13 +109,12 @@ fn bench() {
         let mut times = Vec::new();
         let (mut fix, mut done, mut clean) = (Score::default(), Score::default(), Score::default());
         let mut saved: i64 = 0;
+        let mut changed = Vec::new();
         let mut done_by_fix = 0; // недописанное слово словарь принял за опечатку
         let mut rng = Rng(7);
         let run = |ctx: &str, word: &str, times: &mut Vec<f64>| {
             let t = Instant::now();
-            let (mut cache, logits) = m.prefill(&format!("{ctx}{word}"), MAX_COMPLETION);
-            let (sugg, p) = greedy_word(&m, &mut cache, model::softmax(&logits));
-            let got = dict.word_end(word, &sugg, p, THRESHOLD);
+            let got = change(&m, &dict, ctx, word);
             times.push(t.elapsed().as_secs_f64() * 1000.0);
             got
         };
@@ -94,13 +122,18 @@ fn bench() {
             let mut ctx = String::new();
             for w in line.split(' ') {
                 let n = w.chars().count();
-                if n >= 4 && w.chars().all(|c| ('а'..='я').contains(&c) || c == 'ё') && dict.count(w) >= 50 {
-                    // верное слово целиком: любая правка — ложная
+                let russian = w.chars().all(|c| ('а'..='я').contains(&c) || c == 'ё');
+                if n >= 2 && russian {
+                    // слово как есть, в том числе редкое: любая правка — ложная
+                    // (немного завышает: в живом тексте есть и настоящие опечатки)
                     let got = run(&ctx, w, &mut times);
-                    if got.is_some() {
+                    if let Some(c) = &got {
                         saved -= 2;
+                        changed.push(format!("{w}→{}", c.target()));
                     }
                     clean.add(got, "\u{0}");
+                }
+                if n >= 4 && russian && dict.count(w) >= 50 {
                     // опечатка
                     fix.add(run(&ctx, &typo(w, &mut rng), &mut times), w);
                     // недописанное слово: обрываем на 1..3 буквы раньше
@@ -142,7 +175,7 @@ fn bench() {
             "complete_right_pct": done.pct(done.right), "complete_wrong_pct": done.pct(done.wrong), "complete_wrong_by_fix_pct": done.pct(done_by_fix),
             "false_change_per_100": clean.pct(clean.wrong), "saved_keys_per_100_words": saved as f64 * 100.0 / words,
         });
-        println!("{row}");
+        println!("{row}\nизменённые слова живого текста: {}", changed.join(", "));
         out.push_str(&format!("{row}\n"));
     }
     if let Ok(p) = std::env::var("KB_BENCH_OUT") {

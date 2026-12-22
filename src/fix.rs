@@ -1,15 +1,17 @@
-//! Исправление опечаток по словарю: если слово редкое, а на расстоянии одной правки есть
-//! частое слово, предлагаем его (как Fix в makes-sense, только со словоформами русского).
+//! Исправление опечаток. Словарь предлагает замены, похожие на настоящий промах по клавишам,
+//! а решает языковая модель по контексту (см. `decide` в main.rs). Главное правило: не мешать печатать.
+//! Сомневаемся — не трогаем.
 
 use std::collections::HashMap;
 use std::fs;
 
-const KNOWN: u32 = 50; // слово встречалось хотя бы столько раз: считаем его верным
+const KNOWN: u32 = 50; // слово встречалось хотя бы столько раз: оно верное, не трогаем
 const MIN_CANDIDATE: u32 = 200; // замена должна быть частым словом
-const RATIO: u32 = 20; // и намного частее исходного
+const MAX_CANDIDATES: usize = 8; // столько самых частых замен проверяет модель
 
 const COMPLETE_MIN: u32 = 30; // дописываем только до слова, которое реально встречается
-const COMPLETE_RATIO: u32 = 20; // и намного частее набранного («спасиб» 69 → «спасибо» 25 тыс.; «дел» не трогаем)
+const COMPLETE_RATIO: u32 = 200; // а само набранное — намного реже («спасиб» 69 → «спасибо» 25 тыс.; «дел» не трогаем)
+const LAYOUT_RATIO: u32 = 20;
 
 /// Что сделать со словом, когда пользователь его закончил (пробел или знак препинания).
 #[derive(Clone, Debug, PartialEq)]
@@ -55,85 +57,135 @@ impl Dict {
         self.counts.get(word).copied().unwrap_or(0)
     }
 
-    /// Конец слова: сначала опечатка по словарю; если её нет, модель уверена в продолжении,
-    /// а целое слово встречается намного чаще набранного — значит, слово не дописано: дописываем.
-    pub fn word_end(&self, word: &str, sugg: &str, p: f32, threshold: f32) -> Option<Change> {
-        if let Some(f) = self.correct(word) {
-            return Some(Change::Fix(f));
-        }
-        if sugg.is_empty() || p < threshold || word.chars().count() < 2 {
+    /// Слово не дописано? Модель уверена в продолжении, а целое слово встречается намного чаще набранного.
+    pub fn complete(&self, word: &str, sugg: &str, p: f32, threshold: f32) -> Option<String> {
+        if sugg.is_empty() || p < threshold || word.chars().count() < 3 || !is_russian(word) {
             return None;
         }
         let full = format!("{word}{sugg}");
         let (own, whole) = (self.count(word), self.count(&full));
-        (whole >= COMPLETE_MIN && whole >= COMPLETE_RATIO * (own + 1)).then_some(Change::Complete(full))
+        (whole >= COMPLETE_MIN && whole >= COMPLETE_RATIO * own).then_some(full)
     }
 
     /// Набрано в чужой раскладке? `typed` — как набрано, `other` — те же клавиши в другой раскладке
     /// («ghbdtn» / «привет»). Да, если в другой раскладке получается частое слово, а набранное
-    /// почти не встречается (так «hello» не превратится в «руддщ»).
-    pub fn wrong_layout(&self, typed: &str, other: &str) -> bool {
+    /// почти не встречается (так «hello» не превратится в «руддщ»). `prev` — последняя буква перед словом:
+    /// короткое слово на том же языке, что и предыдущее, не трогаем («react vs», а не «react мы»).
+    pub fn wrong_layout(&self, typed: &str, other: &str, prev: Option<char>) -> bool {
         let core = |s: &str| s.trim_matches(|c: char| !c.is_alphabetic()).to_lowercase();
         let (a, b) = (core(typed), core(other));
-        if b.chars().count() < 2 || !b.chars().all(char::is_alphabetic) {
+        let len = b.chars().count();
+        // одна буква со знаком («v,») — это буква со знаком, а не «мб»
+        if len < 2 || a.chars().count() < 2 || !b.chars().all(char::is_alphabetic) {
+            return false;
+        }
+        let same_script = prev.is_some_and(|p| p.is_ascii() == a.starts_with(|c: char| c.is_ascii()));
+        if len <= 3 && same_script {
             return false;
         }
         let (own, conv) = (self.count(&a), self.count(&b));
-        conv >= KNOWN && conv >= COMPLETE_RATIO * (own + 1)
+        conv >= KNOWN && conv >= LAYOUT_RATIO * (own + 1)
     }
 
-    /// Слово в нижнем регистре -> исправление, если оно нужно.
-    pub fn correct(&self, word: &str) -> Option<String> {
-        let chars: Vec<char> = word.chars().collect();
-        if chars.len() < 3 || !chars.iter().all(|c| c.is_alphabetic()) {
-            return None;
+    /// Возможные исправления слова (в нижнем регистре): частые слова на расстоянии одного промаха
+    /// и цена этого промаха. Пусто — слово не трогаем: оно верное, короткое или не русское.
+    pub fn candidates(&self, word: &str) -> Vec<(String, f32)> {
+        let w: Vec<char> = word.chars().collect();
+        if w.len() < 3 || !is_russian(word) || self.count(word) >= KNOWN {
+            return Vec::new();
         }
-        let own = self.counts.get(word).copied().unwrap_or(0);
-        if own >= KNOWN {
-            return None;
+        let mut best: HashMap<String, f32> = HashMap::new();
+        for (cand, cost) in slips(&w) {
+            if self.count(&cand) >= MIN_CANDIDATE {
+                let c = best.entry(cand).or_insert(cost);
+                *c = c.min(cost);
+            }
         }
-        let alphabet: Vec<char> = if chars.iter().any(|c| ('а'..='я').contains(c) || *c == 'ё') {
-            ('а'..='я').chain(['ё']).collect()
-        } else {
-            ('a'..='z').collect()
-        };
-        edits1(&chars, &alphabet)
-            .filter_map(|(w, at)| self.counts.get(&w).map(|&c| (w, at, c)))
-            .filter(|(_, _, c)| *c >= MIN_CANDIDATE && *c >= RATIO * (own + 1))
-            // первую букву люди ошибаются редко: «востановить» — это «восстановить», а не «остановить»
-            .max_by_key(|(_, at, c)| if *at == 0 { c / FIRST_LETTER_PENALTY } else { *c })
-            .map(|(w, _, _)| w)
+        let mut out: Vec<(String, f32)> = best.into_iter().collect();
+        out.sort_by_key(|(c, _)| std::cmp::Reverse(self.count(c)));
+        out.truncate(MAX_CANDIDATES);
+        out
     }
 }
 
-const FIRST_LETTER_PENALTY: u32 = 10;
+/// Латиницу не правим и не дописываем: в словаре её мало, а набирают ею код, команды и названия.
+fn is_russian(w: &str) -> bool {
+    w.chars().all(|c| matches!(c, 'а'..='я' | 'ё'))
+}
 
-/// Все слова на расстоянии одной правки (удаление, перестановка соседних, замена, вставка)
-/// вместе с позицией правки.
-fn edits1<'a>(w: &'a [char], alphabet: &'a [char]) -> impl Iterator<Item = (String, usize)> + 'a {
+/// Соседние клавиши русской раскладки: ряды сдвинуты на полклавиши, как на настоящей клавиатуре.
+fn near(a: char, b: char) -> bool {
+    let at = |c: char| {
+        ["йцукенгшщзхъ", "фывапролджэ", "ячсмитьбю"].iter().enumerate().find_map(|(row, keys)| {
+            let col = keys.chars().position(|k| k == c)?;
+            Some((row as f32, col as f32 + [0.0, 0.25, 0.75][row]))
+        })
+    };
+    let (Some((r1, x1)), Some((r2, x2))) = (at(a), at(b)) else { return false };
+    a != b && (r1 - r2).abs() <= 1.0 && (x1 - x2).abs() <= 1.0
+}
+
+/// Пишут на слух: безударные гласные, парные согласные.
+fn sounds_like(a: char, b: char) -> bool {
+    ["оа", "еи", "ея", "иы", "её", "эе", "шщ", "ьъ", "зс", "дт", "бп", "гк", "вф", "жш"]
+        .iter()
+        .any(|p| p.contains(a) && p.contains(b))
+}
+
+// цена промаха: насколько увереннее должна быть модель (в единицах ln P)
+const EASY: f32 = 1.0; // две буквы местами, задвоенная буква
+const USUAL: f32 = 2.0; // соседняя клавиша, пропущенная буква, написание на слух
+
+/// Что могли хотеть набрать, если в `w` ровно один промах, и цена промаха.
+/// Замены, не похожие на промах («сквад» → «склад»), сюда не попадают.
+fn slips(w: &[char]) -> Vec<(String, f32)> {
+    let mut out = Vec::new();
+    let mut add = |v: Vec<char>, cost: f32| out.push((v.into_iter().collect::<String>(), cost));
     let n = w.len();
-    let s = |v: Vec<char>| v.into_iter().collect::<String>();
-    let deletes = (0..n).map(move |i| (s([&w[..i], &w[i + 1..]].concat()), i));
-    let swaps = (0..n.saturating_sub(1)).map(move |i| {
-        let mut v = w.to_vec();
-        v.swap(i, i + 1);
-        (s(v), i)
-    });
-    let replaces = (0..n).flat_map(move |i| {
-        alphabet.iter().map(move |&c| {
+    let alphabet = || ('а'..='я').chain(['ё']);
+    for i in 0..n {
+        // лишняя буква: задвоилась или задели соседнюю клавишу
+        let around = [i.checked_sub(1).map(|j| w[j]), w.get(i + 1).copied()];
+        let without = || [&w[..i], &w[i + 1..]].concat();
+        if around.contains(&Some(w[i])) {
+            add(without(), EASY);
+        } else if around.iter().flatten().any(|&c| near(c, w[i])) {
+            add(without(), USUAL);
+        }
+        // две буквы местами
+        if i + 1 < n {
+            let mut v = w.to_vec();
+            v.swap(i, i + 1);
+            add(v, EASY);
+        }
+        // не та буква; в первой ошибаются редко, зато новые слова отличаются часто: «деплой» — не «теплой»
+        for c in alphabet().filter(|&c| i > 0 && (near(c, w[i]) || sounds_like(c, w[i]))) {
             let mut v = w.to_vec();
             v[i] = c;
-            (s(v), i)
-        })
-    });
-    let inserts = (0..=n).flat_map(move |i| {
-        alphabet.iter().map(move |&c| {
+            add(v, USUAL);
+        }
+    }
+    // пропущенная буква
+    for i in 0..=n {
+        for c in alphabet() {
             let mut v = w.to_vec();
             v.insert(i, c);
-            (s(v), i)
-        })
-    });
-    deletes.chain(swaps).chain(replaces).chain(inserts)
+            add(v, USUAL);
+        }
+    }
+    out
+}
+
+/// Обычное ли это слово. `token` — всё от последнего пробела, `before` — текст до слова.
+/// Не трогаем части адресов, путей, команд и слов с дефисом («/деплой», «кто-т»), сокращения («СПР»)
+/// и имена: слово с большой буквы не в начале фразы.
+pub fn is_plain(token: &str, word: &str, before: &str) -> bool {
+    let mut letters = word.chars();
+    let capital = letters.next().is_some_and(char::is_uppercase);
+    let phrase_start = before.trim_end_matches(' ').chars().last().is_none_or(|c| "\n.!?…".contains(c));
+    token.trim_start_matches(['"', '«', '„', '“', '(']) == word
+        && !letters.any(char::is_uppercase)
+        && (!capital || phrase_start)
 }
 
 /// Переносит регистр набранного слова на исправленное: «Превет» -> «Привет».
@@ -155,58 +207,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fixes_typos_keeps_known_words() {
-        let d = Dict::from_pairs(&[("привет", 7680), ("завтра", 3963), ("превед", 40), ("кот", 900)]);
-        assert_eq!(d.correct("превет").as_deref(), Some("привет")); // замена
-        assert_eq!(d.correct("зватра").as_deref(), Some("завтра")); // перестановка
-        assert_eq!(d.correct("завтрра").as_deref(), Some("завтра")); // лишняя буква
-        assert_eq!(d.correct("привет"), None); // и так верно
-        assert_eq!(d.correct("кт"), None); // слишком короткое
-        assert_eq!(d.correct("абвгд"), None); // не на что заменить
+    fn offers_only_likely_slips() {
+        let d = Dict::from_pairs(&[("привет", 7680), ("завтра", 3963), ("склад", 900), ("теплой", 900), ("так", 9000),
+                                   ("таск", 60), ("правила", 5000)]);
+        let c = |w: &str| d.candidates(w).into_iter().map(|(w, _)| w).collect::<Vec<_>>();
+        assert_eq!(c("превет"), ["привет"]); // на слух
+        assert_eq!(c("поивет"), ["привет"]); // соседняя клавиша
+        assert_eq!(c("зватра"), ["завтра"]); // перестановка
+        assert_eq!(c("завтрра"), ["завтра"]); // лишняя буква
+        assert_eq!(c("зватр"), Vec::<String>::new()); // два промаха — уже гадание
+        for ok in ["привет", "таск", "сквад", "деплой", "github", "па"] {
+            assert_eq!(c(ok), Vec::<String>::new(), "{ok} не трогаем");
+        }
         assert_eq!(match_case("Превет", "привет"), "Привет");
-        assert_eq!(match_case("ПРЕВЕТ", "привет"), "ПРИВЕТ");
+    }
+
+    #[test]
+    fn plain_words_only() {
+        assert!(is_plain("превет", "превет", "\nну "));
+        assert!(is_plain("(превет", "превет", "\nну ("));
+        assert!(is_plain("Превет", "Превет", "\n")); // начало фразы
+        assert!(is_plain("Превет", "Превет", "\nну да. "));
+        assert!(!is_plain("Кричун", "Кричун", "\nпишет ")); // имя
+        assert!(!is_plain("СПР", "СПР", "\n")); // сокращение
+        assert!(!is_plain("/деплой", "деплой", "\n/")); // команда
+        assert!(!is_plain("кто-т", "т", "\nкто-")); // дефис
+        assert!(!is_plain("", "превет", "\n")); // вернулись Backspace в старое слово: правят руками
     }
 
     #[test]
     fn detects_wrong_layout() {
-        let d = Dict::from_pairs(&[("привет", 7680), ("обувь", 300), ("hello", 500), ("да", 90000), ("lf", 3)]);
-        assert!(d.wrong_layout("ghbdtn", "привет"));
-        assert!(d.wrong_layout("Ghbdtn,", "Привет,")); // регистр и знак по краям не мешают
-        assert!(d.wrong_layout("j,elm", "обувь")); // «б» в английской раскладке — запятая
-        assert!(d.wrong_layout("lf", "да"));
-        assert!(!d.wrong_layout("hello", "руддщ")); // настоящее английское слово
-        assert!(d.wrong_layout("руддщ", "hello"));
-        assert!(!d.wrong_layout("qwzx", "йцяч")); // мусор в обе стороны
+        let d = Dict::from_pairs(&[("привет", 7680), ("обувь", 300), ("hello", 500), ("да", 90000), ("lf", 3), ("мб", 1379)]);
+        assert!(d.wrong_layout("ghbdtn", "привет", None));
+        assert!(d.wrong_layout("Ghbdtn,", "Привет,", None)); // регистр и знак по краям не мешают
+        assert!(d.wrong_layout("j,elm", "обувь", None)); // «б» в английской раскладке — запятая
+        assert!(d.wrong_layout("lf", "да", None));
+        assert!(!d.wrong_layout("hello", "руддщ", None)); // настоящее английское слово
+        assert!(d.wrong_layout("руддщ", "hello", None));
+        assert!(!d.wrong_layout("qwzx", "йцяч", None)); // мусор в обе стороны
+        assert!(!d.wrong_layout("v,", "мб", None)); // буква со знаком
+        assert!(!d.wrong_layout("lf", "да", Some('t'))); // короткое слово посреди английского текста
+        assert!(d.wrong_layout("lf", "да", Some('у')));
     }
 
     #[test]
-    fn word_end_completes_unfinished_words() {
+    fn completes_unfinished_words() {
         let d = Dict::from_pairs(&[
             ("привет", 7680), ("завтра", 3963), ("кот", 900), ("котлета", 300),
             ("спасиб", 69), ("спасибо", 25231), ("дел", 2966), ("дела", 7072), ("встретимся", 93),
         ]);
-        let c = |w: &str, s: &str, p: f32| d.word_end(w, s, p, 0.6);
+        let c = |w: &str, s: &str, p: f32| d.complete(w, s, p, 0.6).map(Change::Complete);
         assert_eq!(c("зав", "тра", 0.8), Some(Change::Complete("завтра".into()))); // дописали
         assert_eq!(c("зав", "тра", 0.4), None); // модель не уверена
         assert_eq!(c("кот", "лета", 0.9), None); // «кот» — уже готовое слово
         assert_eq!(c("зав", "трак", 0.9), None); // такого слова нет в словаре
-        assert_eq!(c("з", "автра", 0.9), None); // одна буква — рано
+        assert_eq!(c("з", "автра", 0.9), None); // одна-две буквы — рано
+        assert_eq!(c("за", "втра", 0.9), None);
         assert_eq!(c("спасиб", "о", 1.0), Some(Change::Complete("спасибо".into()))); // частая недописка
         assert_eq!(c("встретимс", "я", 1.0), Some(Change::Complete("встретимся".into())));
         assert_eq!(c("дел", "а", 0.7), None); // «дел» — настоящее слово
-        assert_eq!(c("превет", "", 0.0), Some(Change::Fix("привет".into()))); // опечатка важнее
     }
 
-    /// На настоящем словаре: частые опечатки чинятся, разговорные слова не трогаются.
-    #[test]
-    fn real_dictionary() {
-        let Ok(d) = Dict::load("words.txt") else { return };
-        for (typo, want) in [("превет", "привет"), ("сегодя", "сегодня"), ("спасибл", "спасибо"), ("каг", "как"),
-                             ("зватра", "завтра"), ("пожалуйтса", "пожалуйста"), ("востановить", "восстановить")] {
-            assert_eq!(d.correct(typo).as_deref(), Some(want), "{typo}");
-        }
-        for ok in ["щас", "лол", "норм", "кринж", "спасибо", "завтра", "github"] {
-            assert_eq!(d.correct(ok), None, "{ok} не опечатка");
-        }
-    }
 }

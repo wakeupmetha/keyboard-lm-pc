@@ -135,7 +135,7 @@ pub struct State {
     pub sugg_p: f32,
     pub sugg_version: u64,
     pub next: Vec<(char, f32)>,
-    pub preview: Option<fix::Change>, // что случится, если сейчас закончить слово
+    pub change: Option<fix::Change>, // что случится, если сейчас закончить слово
     pub infer_ms: f32,
     // для виджета
     pub event: Option<(Instant, Event)>,
@@ -156,21 +156,19 @@ impl State {
         self.event = Some((Instant::now(), e));
     }
 
-    /// Что сделать с текущим словом при пробеле (по свежей подсказке модели).
+    /// Что сделать с текущим словом, если оно закончилось. Модель не успела посчитать — ничего.
     pub fn word_end_change(&self) -> Option<fix::Change> {
-        let fresh = self.sugg_version == self.version;
-        let (s, p) = if fresh { (self.sugg.as_str(), self.sugg_p) } else { ("", 0.0) };
-        let w = self.word.to_lowercase();
-        if self.ignore.contains(&w) {
+        let lower = self.word.to_lowercase();
+        if self.sugg_version != self.version || self.ignore.contains(&lower) {
             return None;
         }
-        DICT.get().unwrap().word_end(&w, s, p, self.threshold)
+        let before = self.text.strip_suffix(&lower)?;
+        self.change.clone().filter(|_| fix::is_plain(&self.token_text, &self.word, before))
     }
 
-    /// Подсказка свежая и уверенная: её показываем серым после набранного.
+    /// Подсказка после набранного: ровно то, что допишет пробел.
     pub fn shown_suggestion(&self) -> Option<&str> {
-        let fresh = self.sugg_version == self.version && !self.sugg.is_empty() && self.sugg_p >= self.threshold;
-        fresh.then_some(self.sugg.as_str())
+        matches!(self.word_end_change(), Some(fix::Change::Complete(_))).then_some(self.sugg.as_str())
     }
 }
 
@@ -232,6 +230,53 @@ fn greedy_word(m: &model::Model, cache: &mut model::Cache, mut probs: Vec<f32>) 
     (sugg, p)
 }
 
+/// ln P(слово целиком и конец слова | контекст) для каждого из слов.
+fn word_scores(m: &model::Model, ctx: &str, words: &[&str]) -> Vec<f32> {
+    let longest = words.iter().map(|w| w.chars().count()).max().unwrap_or(0);
+    let (start, logits) = m.prefill(ctx, longest + 1);
+    let first = model::softmax(&logits);
+    words
+        .iter()
+        .map(|w| {
+            let (mut cache, mut probs, mut ln) = (start.clone(), first.clone(), 0.0);
+            for c in w.chars() {
+                let Some(id) = m.id(c) else { return f32::MIN };
+                ln += probs[id].ln();
+                probs = model::softmax(&m.step(&mut cache, id));
+            }
+            let end: f32 = probs.iter().zip(&m.vocab).filter(|(_, c)| !c.is_alphabetic()).map(|(p, _)| p).sum();
+            ln + end.ln()
+        })
+        .collect()
+}
+
+/// Во сколько раз замена должна быть вероятнее набранного (в единицах ln P). Подобрано на чатах, Пикабу
+/// и Википедии: выше — меньше правок, ниже — чаще портит верные слова. Второй порог — для слов, которые
+/// в словаре есть, но редки: «таск» и «ноды» верные, а «елси» и «сколкьо» просто частые опечатки.
+const MARGIN_UNKNOWN: f32 = 8.0;
+const MARGIN_RARE: f32 = 14.0;
+
+/// Что сделать с законченным словом. Исправляем, только если замена в этом контексте намного
+/// вероятнее набранного, даже с поправкой на цену промаха; иначе дописываем или не трогаем.
+fn decide(m: &model::Model, dict: &fix::Dict, ctx: &str, word: &str, sugg: &str, p: f32, threshold: f32) -> Option<fix::Change> {
+    let cands = dict.candidates(word);
+    if !cands.is_empty() && word.chars().count() < 20 {
+        let words: Vec<&str> = std::iter::once(word).chain(cands.iter().map(|(w, _)| w.as_str())).collect();
+        let ln = word_scores(m, ctx, &words);
+        let best = cands
+            .iter()
+            .zip(&ln[1..])
+            // маленькая модель недооценивает частые слова: добавляем частоту из словаря
+            .map(|((w, cost), l)| (w, l - ln[0] - cost + 0.5 * (dict.count(w) as f32 / 1000.0).ln()))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let margin = if dict.count(word) == 0 { MARGIN_UNKNOWN } else { MARGIN_RARE };
+        if let Some((w, _)) = best.filter(|(_, gain)| *gain >= margin) {
+            return Some(fix::Change::Fix(w.clone()));
+        }
+    }
+    dict.complete(word, sugg, p, threshold).map(fix::Change::Complete)
+}
+
 fn engine(m: model::Model, rx: Receiver<()>, ui: egui::Context) {
     while rx.recv().is_ok() {
         while rx.try_recv().is_ok() {} // пачку нажатий считаем один раз
@@ -247,9 +292,11 @@ fn engine(m: model::Model, rx: Receiver<()>, ui: egui::Context) {
         let next = order[..5].iter().map(|&i| (m.vocab[i], probs[i])).collect();
 
         let (sugg, p) = if word.is_empty() { (String::new(), 1.0) } else { greedy_word(&m, &mut cache, probs) };
-        let preview = (!word.is_empty())
-            .then(|| DICT.get().unwrap().word_end(&word.to_lowercase(), &sugg, p, threshold))
-            .flatten();
+        let lower = word.to_lowercase();
+        let change = text
+            .strip_suffix(&lower)
+            .filter(|_| !word.is_empty())
+            .and_then(|ctx| decide(&m, DICT.get().unwrap(), ctx, &lower, &sugg, p, threshold));
 
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
         if !word.is_empty() {
@@ -261,7 +308,7 @@ fn engine(m: model::Model, rx: Receiver<()>, ui: egui::Context) {
         st.sugg_p = p;
         st.sugg_version = version;
         st.next = next;
-        st.preview = preview;
+        st.change = change;
         st.infer_ms = ms;
         drop(st);
         ui.request_repaint();
@@ -320,9 +367,7 @@ fn run() -> Result<(), String> {
     WAKE.set(tx).ok();
     std::thread::spawn(hook::run);
     std::thread::spawn(tray::run);
-    win::pin_windows(ui::PILL_TITLE, ui::FLYOUT_TITLE, || {
-        STATE.get().unwrap().lock().unwrap().pill_pos
-    });
+    win::pin_pill(ui::PILL_TITLE, || STATE.get().unwrap().lock().unwrap().pill_pos);
 
     let (pos, size) = ui::pill_placement();
     let options = eframe::NativeOptions {

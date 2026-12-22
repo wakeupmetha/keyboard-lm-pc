@@ -250,10 +250,8 @@ fn on_char(st: &mut State, c: char) -> bool {
             st.undo = None; // слишком далеко ушли: откат уже не нужен
         }
     }
-    if c != ' ' {
-        st.token_text.push(c);
-    }
     if lc.is_alphabetic() && known {
+        st.token_text.push(c);
         st.text.push(lc);
         st.word.push(c);
         bump(st);
@@ -272,9 +270,11 @@ fn on_char(st: &mut State, c: char) -> bool {
         st.text.push(if known { lc } else { ' ' });
     }
     st.word.clear();
-    if c == ' ' {
+    if c == ' ' || swallowed {
         st.token.clear();
         st.token_text.clear();
+    } else {
+        st.token_text.push(c);
     }
     let extra = st.text.chars().count().saturating_sub(300);
     if extra > 0 {
@@ -292,11 +292,12 @@ fn fix_layout(st: &mut State) -> bool {
     let Some(target) = target else { return false };
     let other = crate::win::keys_in_layout(&st.token, target);
     let dict = DICT.get().unwrap();
-    if st.ignore.contains(&typed.to_lowercase()) || !dict.wrong_layout(&typed, &other) {
+    let n = typed.chars().count();
+    let prev = st.text.chars().rev().skip(n).take_while(|c| *c != '\n').find(|c| c.is_alphabetic());
+    if st.ignore.contains(&typed.to_lowercase()) || !dict.wrong_layout(&typed, &other, prev) {
         return false;
     }
     debug(format!("раскладка: «{typed}» → «{other}», переключаю раскладку окна"));
-    let n = typed.chars().count();
     send(n, &format!("{other} "));
     crate::win::switch_layout(target);
     pop_text(st, n);
@@ -363,6 +364,7 @@ fn to_char(st: &mut State, vk: u16, scan: u32) -> Option<char> {
         if pressed(VK_SHIFT) {
             keys[VK_SHIFT as usize] = 0x80;
         }
+        keys[VK_CAPITAL as usize] = (GetKeyState(VK_CAPITAL as i32) & 1) as u8;
         let mut buf = [0u16; 8];
         // флаг 4: не трогать состояние клавиатуры (мёртвые клавиши и т.п.)
         let n = ToUnicodeEx(vk as u32, scan, keys.as_ptr(), buf.as_mut_ptr(), 8, 4, layout);
@@ -402,31 +404,28 @@ fn send_when_released(backspaces: usize, text: &str) {
     });
 }
 
-/// Стереть n символов и напечатать text. В отдельном потоке, чтобы не держать хук.
+/// Стереть n символов и напечатать text. Прямо из хука: пока он не вернулся, Windows держит следующую
+/// клавишу, и быстрая печать не вклинивается между нашими Backspace и вставкой.
 fn send(backspaces: usize, text: &str) {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let text = text.to_string();
-    std::thread::spawn(move || {
-        let key = |vk: u16, scan: u16, flags: u32| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: OUR_MARK } },
-        };
-        let mut inputs = Vec::new();
-        for _ in 0..backspaces {
-            inputs.push(key(VK_BACK, 0, 0));
-            inputs.push(key(VK_BACK, 0, KEYEVENTF_KEYUP));
-        }
-        for u in units {
-            inputs.push(key(0, u, KEYEVENTF_UNICODE));
-            inputs.push(key(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
-        }
-        let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
-        let note = if sent as usize == inputs.len() {
-            String::new()
-        } else {
-            // обычно значит: окно запущено от администратора, а мы нет (Windows блокирует ввод)
-            format!(" — ОШИБКА, ошибка Windows {}", unsafe { windows_sys::Win32::Foundation::GetLastError() })
-        };
-        debug(format!("вставка: ⌫×{backspaces} + «{text}», отправлено {sent} из {} событий{note}", inputs.len()));
-    });
+    let key = |vk: u16, scan: u16, flags: u32| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: OUR_MARK } },
+    };
+    let mut inputs = Vec::new();
+    for _ in 0..backspaces {
+        inputs.push(key(VK_BACK, 0, 0));
+        inputs.push(key(VK_BACK, 0, KEYEVENTF_KEYUP));
+    }
+    for u in text.encode_utf16() {
+        inputs.push(key(0, u, KEYEVENTF_UNICODE));
+        inputs.push(key(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+    }
+    let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+    let note = if sent as usize == inputs.len() {
+        String::new()
+    } else {
+        // обычно значит: окно запущено от администратора, а мы нет (Windows блокирует ввод)
+        format!(" — ОШИБКА, ошибка Windows {}", unsafe { windows_sys::Win32::Foundation::GetLastError() })
+    };
+    debug(format!("вставка: ⌫×{backspaces} + «{text}», отправлено {sent} из {} событий{note}", inputs.len()));
 }
