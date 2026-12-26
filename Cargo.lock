@@ -874,6 +874,7 @@ dependencies = [
  "serde_json",
  "windows",
  "windows-sys 0.101.0",
+ "winit",
  "winresource",
 ]
 

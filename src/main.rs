@@ -388,6 +388,11 @@ fn run() -> Result<(), String> {
         options,
         Box::new(move |cc| {
             win::install_fonts(&cc.egui_ctx);
+            // egui-winit сам включает тень окнам без рамки, а на панели задач она лишняя
+            if let Some(w) = cc.winit_window() {
+                use winit::platform::windows::WindowExtWindows;
+                w.set_undecorated_shadow(false);
+            }
             let ui = cc.egui_ctx.clone();
             tray::UI.set(ui.clone()).ok();
             std::thread::spawn(move || engine(m, rx, ui));
