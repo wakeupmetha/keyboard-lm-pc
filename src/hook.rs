@@ -5,24 +5,67 @@
 use crate::fix::{match_case, Change};
 use crate::{bump, debug, Event, Hotkey, KeyRec, State, Undo, DICT, STATE};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU32, Ordering};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// Метка наших вставок в dwExtraInfo («KBLM»), чтобы хук не обрабатывал их второй раз.
 const OUR_MARK: usize = 0x4B42_4C4D;
 
+/// Когда хук вызывали в последний раз (GetTickCount, мс).
+static LAST_SEEN: AtomicU32 = AtomicU32::new(0);
+
 pub fn run() {
     unsafe {
-        let module = GetModuleHandleW(std::ptr::null());
-        SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0);
-        SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
+        let mut hooks = install();
+        SetTimer(null_mut(), 0, 2000, None);
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_TIMER {
+                revive(&mut hooks);
+            }
+        }
     }
 }
 
+fn seen() {
+    LAST_SEEN.store(unsafe { GetTickCount() }, Ordering::Relaxed);
+}
+
+fn install() -> [HHOOK; 2] {
+    seen();
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        [
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0),
+            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0),
+        ]
+    }
+}
+
+/// Не успели ответить за LowLevelHooksTimeout (компьютер был занят) — Windows молча снимает хук, и узнать
+/// об этом можно только косвенно: ввод в системе был, а нас не вызвали. Тогда ставим хуки заново.
+/// Лишний раз сработает, если печатают в окне администратора (его клавиш мы не видим), это безвредно.
+fn revive(hooks: &mut [HHOOK; 2]) -> bool {
+    let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    let missed = unsafe { GetLastInputInfo(&mut last) } != 0
+        && last.dwTime.wrapping_sub(LAST_SEEN.load(Ordering::Relaxed)) as i32 > 1000;
+    if missed {
+        for h in hooks.iter().filter(|h| !h.is_null()) {
+            unsafe { UnhookWindowsHookEx(*h) };
+        }
+        *hooks = install();
+        // часть букв прошла мимо: правка по старому слову стёрла бы не то
+        new_line(&mut STATE.get().unwrap().lock().unwrap());
+        debug("хук не получал ввод: поставлен заново");
+    }
+    missed
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+    seen();
     if code == HC_ACTION as i32 && (wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize) {
         let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         // свои вставки помечены OUR_MARK: их не обрабатываем, остальной ввод (в т.ч. программный) — да
@@ -34,6 +77,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: usize, lparam: isize)
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+    seen();
     if code == HC_ACTION as i32 && (wparam == WM_LBUTTONDOWN as usize || wparam == WM_RBUTTONDOWN as usize) {
         // клик мимо настроек и плашки закрывает настройки (кроме панели задач: там значок в трее)
         use crate::{ui, win};
@@ -428,4 +472,38 @@ fn send(backspaces: usize, text: &str) {
         format!(" — ОШИБКА, ошибка Windows {}", unsafe { windows_sys::Win32::Foundation::GetLastError() })
     };
     debug(format!("вставка: ⌫×{backspaces} + «{text}», отправлено {sent} из {} событий{note}", inputs.len()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Пустая клавиша 0xE8 с нашей меткой: ничего не печатает, но в системе это настоящий ввод.
+    /// Возвращает, увидел ли её хук.
+    fn tap_is_seen() -> bool {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let before = LAST_SEEN.load(Ordering::Relaxed);
+        mask_alt_menu(true);
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        for _ in 0..20 {
+            unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) };
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        LAST_SEEN.load(Ordering::Relaxed) != before
+    }
+
+    /// Настоящий хук Windows: сняли его за спиной у программы — он возвращается, а живой не трогаем.
+    #[test]
+    fn removed_hook_is_revived() {
+        STATE.set(std::sync::Mutex::new(State { paused: true, word: "при".into(), ..Default::default() })).ok();
+        let mut hooks = install();
+        assert!(tap_is_seen());
+        assert!(!revive(&mut hooks), "живой хук переставлять незачем");
+        hooks.iter().for_each(|h| unsafe { assert!(UnhookWindowsHookEx(*h) != 0) });
+        assert!(!tap_is_seen());
+        assert!(revive(&mut hooks));
+        assert!(STATE.get().unwrap().lock().unwrap().word.is_empty());
+        assert!(tap_is_seen());
+        hooks.iter().for_each(|h| unsafe { assert!(UnhookWindowsHookEx(*h) != 0) });
+    }
 }
